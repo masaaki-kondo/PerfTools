@@ -97,8 +97,11 @@ held-out application errors; for a target beyond it (`status = extrapolated`) no
 
 ## Accuracy
 
-Kernel-level mean absolute percentage error of execution time. Held out = leave-one-GPU-out: each GPU is never seen
-in training. Inputs use the representative GPU features and the instruction-issue limit is on.
+Kernel-level mean absolute percentage error (MAPE) of execution time. In-sample = the model trained on all the data,
+with one MAPE over all kernels of the in-sample set together (not averaged per GPU). Held out = leave-one-GPU-out:
+each GPU is never seen in training; held-out mean = the average of the 7 per-GPU values. Inputs use the representative
+GPU features and the instruction-issue limit is on. Training objective: mean squared error (MSE) on the log of
+execution time, so it works like relative error, plus the three physics laws above; the same for every target GPU.
 
 | | In-sample | H200 | H100 | A100 | GH200 | L40S | GB200 | B300 | Held-out mean |
 |---|---|---|---|---|---|---|---|---|---|
