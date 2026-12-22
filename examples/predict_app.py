@@ -23,11 +23,29 @@ Usage (from anywhere; --repo is the PerfTools checkout that holds the models, de
         --base  H200 \
         --specs data/dummy_gpu_specs_ship5.csv --gpu G1_2X \
         --model mlpnn --out results.csv
+    # a GPU the models were trained on, at another SM clock than in training (GB200 at 2.062 GHz)
+    python examples/predict_app.py \
+        --ncu   <HeCBench>/H200/ncu-full/ace-cuda__f899139d.csv \
+        --nsys  <HeCBench>/H200/nsys-kernel-time/ace-cuda__f899139d.csv \
+        --base  H200 \
+        --specs data/v4/gpu_microarch_specs.csv --gpu GB200 --target-clock 2.062 \
+        --model mlpnn --out results.csv
 
 Spec sheet: rows `spec,unit,<GPU columns>...` (the layout of data/dummy_gpu_specs_ship5.csv). Rows read:
     num_sms [count], dram_bandwidth [GB/s], l2_cache_total [MB], peak_fp32 / peak_fp64 / peak_fp16_tensor [TFLOPS],
     dram_latency_model_recommended (or _measured / _paper) [ns], cpu_gpu_bandwidth [GB/s], sm_clock_boost (or sm_clock) [GHz].
 Other rows (architecture, notes, ...) are ignored. Values are taken as absolute specs of the target GPU.
+
+Clock of the target GPU: --target-clock GHZ is the SM clock the target runs at; the compute peaks (FP32 / FP64 /
+    tensor, instruction issue rate) are those at that clock. Default: for a GPU the models were trained on (GB200,
+    H100, ...) the clock its training data ran at (sm_clock_operating in runtime_inputs_training.csv, e.g. GB200
+    1.09 GHz); for a spec-sheet GPU the sheet's sm_clock_boost. The models saw each trained GPU at ONE clock only:
+    another clock is beyond what they saw: when it differs by more than 1%, a note is printed and the status is
+    extrapolated (no 80% range). --runtime-inputs CSV (repeatable; spec,unit,<GPU columns> of
+    trained GPUs) applies any other actual values on top of the model's runtime_inputs_training.csv, as mlp-nn.py /
+    pinn.py do. Three output columns at the end: target_clock_GHz (clock used), training_clock_GHz (clock of the
+    training data; NaN for a spec-sheet GPU) and target_clock_from (--target-clock, --runtime-inputs, training or
+    sheet boost).
 
 Output: one line per call on stdout, and the same as one row appended to --out (header written when the file is new).
 
@@ -41,7 +59,7 @@ Error and confidence (one `status` per call):
     Seed spread (every status): *_seed_min / *_seed_max = the same prediction from each ensemble member alone. It shows
     how much the model is unsure of itself, not how far it is from the truth.
 """
-import argparse, csv, io, os, re, subprocess, sys, tempfile
+import argparse, atexit, csv, io, os, re, subprocess, sys, tempfile
 
 # ----------------------------------------------------------------------------------------------------------------- #
 # Pipeline flags. They select the feature lists of the input CSV and must be set BEFORE the repo modules are         #
@@ -228,13 +246,14 @@ def target_columns(t):
 # ----------------------------------------------------------------------------------------------------------------- #
 # 4. Prediction: the published predictor script, unchanged, on a temporary input CSV                                 #
 # ----------------------------------------------------------------------------------------------------------------- #
-def predict(repo, model, rows, base):
+def predict(repo, model, rows, base, ri_files=()):
     script, art = (os.path.join(repo, p) for p in MODELS[model])
+    ri = [x for p in ri_files for x in ("--runtime-inputs", p)]     # (2026-12-22) actual GPU values (the clock)
     extra = ["--no-route"] if model == "pinn" else []          # PINN: every target from the same weights
     with tempfile.TemporaryDirectory() as td:
         fi, fo = os.path.join(td, "in.csv"), os.path.join(td, "out.csv")
         rows.to_csv(fi, index=False)
-        r = subprocess.run([sys.executable, script, "--csv", fi, "--row", "all", "--artifact", art] + extra +
+        r = subprocess.run([sys.executable, script, "--csv", fi, "--row", "all", "--artifact", art] + extra + ri +
                            ["--out", fo, "--no-comments"], cwd=repo, capture_output=True, text=True,
                            env=dict(os.environ, AT_BASE=base.lower(), PRED_SEED_TIMES="1"))
         # AT_BASE: the real GPU a sheet GPU is built from; PRED_SEED_TIMES: also write each ensemble member's time
@@ -248,9 +267,12 @@ def predict(repo, model, rows, base):
             "limited": pd.to_numeric(P.get("issue_limited", pd.Series(0, index=P.index)), errors="coerce").fillna(0).to_numpy()}
 
 
-def out_of_range(dp, t):
-    """Which absolute specs of the sheet GPU lie outside the GPUs the model was trained on (list of names)."""
-    hw = {g: dp.GPU_HW_FALLBACK[g] for g in TRAINED}; pk = {g: dp.GPU_PEAK_SPECS[g] for g in TRAINED}
+def out_of_range(dp, t, tables=None):
+    """Which absolute specs of the sheet GPU lie outside the GPUs the model was trained on (list of names).
+    tables: (GPU_HW_FALLBACK, GPU_PEAK_SPECS) at the training values; the in-process tables can hold the user's runtime
+    inputs (--runtime-inputs, --target-clock), which must not move the trained range (2026-12-22)."""
+    hw0, pk0 = tables or (dp.GPU_HW_FALLBACK, dp.GPU_PEAK_SPECS)
+    hw = {g: hw0[g] for g in TRAINED}; pk = {g: pk0[g] for g in TRAINED}
     rng = {"num_sms": (MIN_TRAINED_SMS, max(h["n_sms"] for h in hw.values()), t["sms"]),
            "dram_bandwidth": (min(h["dram_bw"] for h in hw.values()), max(h["dram_bw"] for h in hw.values()), t["bw"]),
            "peak_fp32": (min(p["peak_fp32"] for p in pk.values()), max(p["peak_fp32"] for p in pk.values()), t["f32"]),
@@ -258,6 +280,28 @@ def out_of_range(dp, t):
            "peak_fp16_tensor": (min(p["peak_tensor_fp16"] for p in pk.values()), max(p["peak_tensor_fp16"] for p in pk.values()), t["ten"])}
     # 10% slack: the sheet holds datasheet (boost-clock) peaks, the tables the clock the labels were measured at
     return [k for k, (lo, hi, v) in rng.items() if not (lo / 1.1 <= v <= hi * 1.1)]
+
+
+# Columns of a runtime-inputs file that are not GPUs (what the pipeline skips, + model_input).
+RI_NON_GPU = ("spec", "unit", "model_input", "confidence_notes", "source", "notes")
+
+
+def read_ri(path):
+    """(GPU columns, {column: sm_clock_operating [GHz]}) of a runtime-inputs file. Empty cells are left out, a cell that
+    is not a number is NaN, a later row overrides an earlier one (as in the pipeline)."""
+    with open(path, newline="") as f:
+        rd = csv.DictReader(f)
+        cols, clk = [c for c in (rd.fieldnames or []) if c not in RI_NON_GPU], {}
+        for r in rd:
+            if r.get("spec") == "sm_clock_operating":
+                for c in cols:
+                    v = str(r.get(c) or "").strip()
+                    if v:
+                        try:
+                            clk[c] = float(v)
+                        except ValueError:
+                            clk[c] = np.nan
+    return cols, clk
 
 
 def main():
@@ -272,6 +316,14 @@ def main():
     ap.add_argument("--repo", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), help="PerfTools checkout with the models")
     ap.add_argument("--target-nsys", help="optional: nsys kernel-time CSV of the same run measured ON THE TARGET GPU "
                                           "(a real GPU) -> status 'known' and the actual error")
+    ap.add_argument("--runtime-inputs", action="append", default=[], metavar="CSV",
+                    help="actual GPU values (spec,unit,<GPU columns> of trained GPUs) applied on top of the model's "
+                         "runtime_inputs_training.csv, as in mlp-nn.py / pinn.py --runtime-inputs; repeatable. E.g. "
+                         "sm_clock_operating [GHz] of a GPU that runs at another clock than in training")
+    ap.add_argument("--target-clock", type=float, metavar="GHZ",
+                    help="SM clock the target GPU runs at [GHz]. Default: for a GPU the models were trained on the clock "
+                         "its training data ran at (runtime_inputs_training.csv, e.g. GB200 1.09); for a spec-sheet GPU "
+                         "the sheet's sm_clock_boost")
     ap.add_argument("--out", help="CSV to append the result row to")
     a = ap.parse_args()
 
@@ -279,11 +331,59 @@ def main():
     mdir = os.path.dirname(os.path.join(a.repo, MODELS[a.model][0]))
     # same spec sheet + runtime inputs as the predictor (its GPU tables: base GPU specs at the measured clock)
     os.environ.setdefault("GPU_SPEC_SHEET", os.path.join(a.repo, "data", "v4", "gpu_microarch_specs.csv"))
-    os.environ.setdefault("GPU_RUNTIME_INPUTS", os.path.join(a.repo, MODELS[a.model][1], "runtime_inputs_training.csv"))
+    # runtime inputs (2026-12-22): the model's training values, then the user's files, then the --target-clock file (the
+    # last one wins, cell by cell). Plain assignment: mlp-nn.py / pinn.py overwrite the variable from their own
+    # arguments, so the tables here are rebuilt from the same list that the predictor subprocess gets (after the
+    # training-value tables are kept for the trained range).
+    ri_train = os.path.join(a.repo, MODELS[a.model][1], "runtime_inputs_training.csv")
+    ri_user = [os.path.abspath(p) for p in a.runtime_inputs]       # absolute: the predictor runs with cwd = repo
+    for p in ri_user:
+        if not os.path.isfile(p):
+            sys.exit(f"--runtime-inputs: no such file: {p}")
+        if os.pathsep in p:
+            sys.exit(f"--runtime-inputs: {p}: the path holds {os.pathsep!r}, which splits GPU_RUNTIME_INPUTS")
+    clock_csv = None
+    if a.target_clock is not None:
+        if not (np.isfinite(a.target_clock) and a.target_clock > 0):
+            sys.exit(f"--target-clock must be a number > 0 GHz (got {a.target_clock})")
+        clock_dir = tempfile.TemporaryDirectory(prefix="predict_app_")
+        atexit.register(clock_dir.cleanup)                          # removed when the script ends
+        clock_csv = os.path.join(clock_dir.name, "target_clock.csv")
+        with open(clock_csv, "w", newline="") as f:
+            csv.writer(f, lineterminator="\n").writerows([["spec", "unit", a.gpu],
+                                                          ["sm_clock_operating", "GHz", a.target_clock]])
+    ri_all = ri_user + ([clock_csv] if clock_csv else [])           # same list for both predict() calls
+    os.environ["GPU_RUNTIME_INPUTS"] = ri_train                     # training values first (trained range, below)
     sys.path[:0] = [a.repo, mdir]
     import network as core
     import data_pipeline_v2 as dp
     SPEC = core.GPU_SPEC_FEATURES
+    trained_tables = ({g: dict(dp.GPU_HW_FALLBACK[g]) for g in TRAINED}, {g: dict(dp.GPU_PEAK_SPECS[g]) for g in TRAINED})
+    if ri_all:                                                      # then the tables with the user's values on top
+        os.environ["GPU_RUNTIME_INPUTS"] = os.pathsep.join([ri_train] + ri_all)
+        dp._load_spec_sheet_overrides()
+
+    # loud checks (2026-12-22): the pipeline silently ignores a GPU column it does not know, and matches names exactly
+    clk_last, clk_user = {}, set()      # column -> (last sm_clock_operating [GHz], its file); columns the user files set
+    for p in ri_all:
+        cols, clk = read_ri(p)
+        for c in cols:
+            if p != clock_csv and c.lower() not in dp.GPU_CLOCKS:
+                sys.exit(f"--runtime-inputs {p}: column {c!r} is not a GPU the models were trained on (known: "
+                         f"{', '.join(sorted(dp.GPU_CLOCKS))}); values of a spec-sheet GPU belong in the --specs sheet")
+        for c, v in clk.items():
+            clk_last[c] = (v, p)
+            if p != clock_csv:
+                clk_user.add(c)
+    for c, (v, p) in clk_last.items():
+        if c.lower() not in dp.GPU_CLOCKS:      # only the --target-clock file of a spec-sheet GPU: no table to set
+            continue
+        if not v > 0:                           # also NaN: the pipeline reads 0 / NaN as "no clock given" (= boost)
+            sys.exit(f"{p}: sm_clock_operating of {c} must be a number > 0 GHz")
+        got = dp.GPU_CLOCKS[c.lower()]["operating"]
+        if got is None or abs(got - v) / v >= 1e-9:
+            sys.exit(f"{p}: sm_clock_operating {v!r} GHz for column {c!r} was not applied (the pipeline has {got} GHz "
+                     f"for {c.lower()}): spell the column exactly as in the spec sheet, e.g. GB200")
     NCU_COLS = (core.KERNEL_CONFIG_FEATURES + core.WORKLOAD_PROFILE_FEATURES + core.STALL_FEATURES + ["Execution Time"] +
                 ["Predicated-On FFMA Operations Per Cycle [inst]", "Predicated-On FADD Thread Instructions Executed Per Cycle [inst/cycle]",
                  "Predicated-On FMUL Thread Instructions Executed Per Cycle [inst/cycle]", "Predicated-On DFMA Operations Per Cycle [inst]",
@@ -305,14 +405,43 @@ def main():
         rows.append(rec); launches.append(n); meas.append(t)
     X = pd.DataFrame(rows); launches, meas = np.array(launches, float), np.array(meas, float)
 
-    B = predict(a.repo, a.model, X, a.base)                                       # 1x: the base GPU itself
+    B = predict(a.repo, a.model, X, a.base, ri_all)                                       # 1x: the base GPU itself
     tspec = read_sheet(a.specs, a.gpu)
     if not tspec["lat"] == tspec["lat"]:                                          # no DRAM latency in the sheet:
         if a.gpu.lower() not in dp.GPU_LATENCY_BW_SPECS:                          # only a real GPU can fall back
             sys.exit(f"{a.specs}: no DRAM latency for {a.gpu}")
         tspec["lat"] = dp.GPU_LATENCY_BW_SPECS[a.gpu.lower()]["dram_latency_ns"]  # the value the model uses for that GPU
+    # target clock (2026-12-22): a trained GPU (the condition of _table_specs in mlp-nn.py) is predicted from the
+    # predictor's own tables at the operating clock set above, so tspec stays as it is. Any other GPU takes the sheet as
+    # given; with --target-clock its three peaks go from the boost clock to that clock (as prepare_data.py does).
+    g = a.gpu.lower()
+    clk_train, clk_from = np.nan, "sheet boost"
+    if g in dp.GPU_PEAK_SPECS and g in dp.GPU_HW_FALLBACK:
+        if a.target_clock is not None and g not in dp.GPU_CLOCKS:
+            sys.exit(f"--target-clock was not applied: {a.gpu} has no clock entry in the pipeline tables")
+        cl = dp.GPU_CLOCKS.get(g, {})
+        clk_used = cl.get("operating") or cl.get("boost") or np.nan       # the pipeline falls back to boost, too
+        clk_train = next((v for c, v in read_ri(ri_train)[1].items() if c.lower() == g), np.nan)
+        clk_from = "--target-clock" if a.target_clock is not None else (
+            "--runtime-inputs" if any(c.lower() == g for c in clk_user) else "training")
+    elif a.target_clock is not None:
+        boost = tspec["clk"]                                              # Hz
+        if not (np.isfinite(boost) and boost > 0):
+            sys.exit(f"{a.specs}: sm_clock_boost of {a.gpu} must be finite and > 0 to apply --target-clock (got {boost})")
+        cs = a.target_clock * 1e9 / boost                                 # clock / boost
+        tspec["f32"], tspec["f64"], tspec["ten"] = tspec["f32"] * cs, tspec["f64"] * cs, tspec["ten"] * cs
+        tspec["clk"], clk_used, clk_from = a.target_clock * 1e9, a.target_clock, "--target-clock"
+    else:
+        clk_used = tspec["clk"] / 1e9
+    clk_shift = bool(clk_train == clk_train and clk_used == clk_used and abs(clk_used - clk_train) > 0.01 * abs(clk_train))
+    if clk_shift:
+        print(f"note: {a.gpu} predicted at {clk_used:.3f} GHz; the models saw {a.gpu} only at {clk_train:.3f} GHz "
+              f"in training: status extrapolated, no 80% range", file=sys.stderr)
+    if a.target_clock is not None and g == a.base.lower():
+        print("note: --gpu is the base GPU: the 1x reference is predicted at --target-clock too, so the speedup is ~1 "
+              "(predicted_target_ms is still the prediction at that clock)", file=sys.stderr)
     Xt = X.assign(**target_columns(tspec)); Xt["tgt_gpu"] = a.gpu
-    T = predict(a.repo, a.model, Xt, a.base)                                      # the sheet GPU
+    T = predict(a.repo, a.model, Xt, a.base, ri_all)                                      # the sheet GPU
     p_base, p_tgt, lim = B["et"], T["et"], T["limited"]
 
     ok = np.isfinite(launches) & np.isfinite(meas) & np.isfinite(p_base) & (p_base > 0) & np.isfinite(p_tgt) & (p_tgt > 0)
@@ -334,7 +463,9 @@ def main():
                 "speedup_seed_min": float(spd_s.min()), "speedup_seed_max": float(spd_s.max())})
 
     # status: known (measured on the target) / interpolated / extrapolated
-    oor = out_of_range(dp, tspec)
+    oor = out_of_range(dp, tspec, trained_tables)
+    if clk_shift:               # (2026-12-22) a trained GPU at another clock than in training: the band was not fitted there
+        oor.append("sm_clock_operating")
     w = (p_tgt * launches)[ok]; untrusted = float(w[T["trust"][ok] < 1].sum() / w.sum())   # time share outside the trust envelope
     res["untrusted_time_share"] = untrusted
     res["out_of_trained_range"] = ";".join(oor)
@@ -351,10 +482,25 @@ def main():
         res["model_err_target_%"] = (float((p_tgt[m2] * launches[m2]).sum() / 1e6) / res["measured_target_ms"] - 1) * 100
         res["status"] = "known"
 
+    res["target_clock_GHz"] = float(clk_used)                                     # (2026-12-22) clock the target ran at
+    res["training_clock_GHz"] = float(clk_train)                                  # its training data's clock, else NaN
+    res["target_clock_from"] = clk_from
+
     print(", ".join(f"{k}={v:.6g}" if isinstance(v, float) else f"{k}={v}" for k, v in res.items()))
     if a.out:
         new = not os.path.exists(a.out)
-        pd.DataFrame([res]).to_csv(a.out, mode="a", header=new, index=False)
+        out_row = pd.DataFrame([res])
+        if not new:                 # (2026-12-22) an existing file keeps its header: write only the columns it has
+            with open(a.out, newline="") as f:
+                old = next(csv.reader(f), [])
+            if old and old != list(res):
+                if any(c not in res for c in old):
+                    sys.exit(f"{a.out}: its header has columns this script no longer writes: "
+                             f"{[c for c in old if c not in res]}; use a new --out file")
+                print(f"note: {a.out} has an older header: the new columns {[c for c in res if c not in old]} are not "
+                      f"written to it (use a new --out file to get them)", file=sys.stderr)
+                out_row = out_row[old]
+        out_row.to_csv(a.out, mode="a", header=new, index=False)
 
 
 if __name__ == "__main__":

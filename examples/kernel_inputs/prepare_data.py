@@ -29,9 +29,11 @@ Spec features (SRC and TGT), 13 per GPU
         Shared Memory Configuration Size = the most common carveout: 16 KB on compute capability 8.9 / 12.x, else 32 KB
                                            (--smem-config to set it, e.g. for a new SM design)
 GPUs the predictors know (the training GPUs) get the values their training rows carried: spec sheet + the model's
-runtime_inputs_training.csv, peaks at the boost clock (the predictors rescale to the measured clock themselves). Any
-other GPU gets exactly the values of the sheet / --target-specs / --runtime-inputs; give sm_clock_operating there to
-state the clock it will run at (peaks are scaled to it; default: the boost clock).
+runtime_inputs_training.csv, peaks at the boost clock (the predictors rescale to the measured clock themselves). Their
+sm_clock_operating (in --target-specs / --runtime-inputs) is applied by the predictor, not written here: pass the same
+file to mlp-nn.py / pinn.py with --runtime-inputs (a note is printed). Any other GPU gets exactly the values of the
+sheet / --target-specs / --runtime-inputs; give sm_clock_operating there to state the clock it will run at (peaks are
+scaled to it; default: the boost clock).
 """
 import argparse, glob, io, os, re, sys
 
@@ -166,7 +168,9 @@ def main():
     ap.add_argument("--src", required=True, help="GPU the profiles come from (a column of the spec sheet)")
     ap.add_argument("--tgt", required=True, help="target GPU(s), comma-separated (spec-sheet or --target-specs columns)")
     ap.add_argument("--target-specs", help="spec file for GPUs not in the spec sheet (same layout)")
-    ap.add_argument("--runtime-inputs", help="extra runtime values (same layout), e.g. a target's DRAM latency")
+    ap.add_argument("--runtime-inputs", help="extra runtime values (same layout), e.g. a target's DRAM latency; "
+                    "sm_clock_operating counts here only for a GPU the predictors do not know (for a trained GPU the "
+                    "predictor applies it: pass the same file to mlp-nn.py / pinn.py with --runtime-inputs)")
     ap.add_argument("--model-dir", default=os.path.join(ROOT, "MLP_NN"),
                     help="model folder: its network.py (feature lists) is used")
     ap.add_argument("--weights-dir", default=os.path.join(ROOT, "MLP_NN", "v4.55"),
@@ -182,6 +186,12 @@ def main():
 
     files = [SPEC_SHEET] + [p for p in (os.path.join(a.weights_dir, "runtime_inputs_training.csv"), a.target_specs, a.runtime_inputs) if p]
     specs = read_specs(files)                   # sheet + runtime values (DRAM latency, measured overrides) + user files
+    # notes (2026-12-22): a trained GPU's sm_clock_operating in the user's own files is not written (see gpu_specs)
+    mine = read_specs([p for p in (a.target_specs, a.runtime_inputs) if p])
+    for g in dict.fromkeys([a.src] + a.tgt.split(",")):
+        if g in PREDICTOR_GPUS and "sm_clock_operating" in mine.get(g, {}):
+            print(f"note: {g}: sm_clock_operating is applied by the predictor, not written here; pass the same file to "
+                  "mlp-nn.py / pinn.py with --runtime-inputs", file=sys.stderr)
     for g in [a.src] + a.tgt.split(","):
         if g not in specs:
             sys.exit(f"no specs for {g}: not a column of {SPEC_SHEET}; pass it with --target-specs")

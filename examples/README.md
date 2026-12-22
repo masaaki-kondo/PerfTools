@@ -46,7 +46,9 @@ python MLP_NN/mlp-nn.py --csv inputs.csv --row all --out pred.csv
 
 - Targets are columns of `data/v4/gpu_microarch_specs.csv`. For a GPU that is not in it, pass its specs with
   `--target-specs my_gpu.csv` (same layout; `data/dummy_gpu_specs_ship5.csv` is a worked example).
-- `--runtime-inputs FILE` adds actual values (e.g. the target's DRAM latency or operating clock).
+- `--runtime-inputs FILE` adds actual values, e.g. a target's DRAM latency. For a GPU outside the training set it also
+  sets the operating clock (`sm_clock_operating`); for a GPU the models were trained on (e.g. GB200), pass the same file
+  to `mlp-nn.py` / `pinn.py --runtime-inputs`, which apply it.
 - `--smem-config BYTES` sets the target's shared-memory carveout (for a new SM design).
 
 ## Application prediction: app_inputs/ and predict_app.py
@@ -63,6 +65,10 @@ python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894
 python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894646bb.csv \
     --nsys examples/app_inputs/nsys/attention-cuda__894646bb.csv --base H200 \
     --specs data/dummy_gpu_specs_ship5.csv --gpu G3_8X --model mlpnn --out app_pred.csv
+# a trained GPU at another clock (GB200 at 2.062 GHz)
+python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894646bb.csv \
+    --nsys examples/app_inputs/nsys/attention-cuda__894646bb.csv --base H200 \
+    --specs data/v4/gpu_microarch_specs.csv --gpu GB200 --target-clock 2.062 --model mlpnn --out app_pred.csv
 ```
 
 | Option | Meaning |
@@ -72,9 +78,14 @@ python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894
 | `--specs`, `--gpu` | spec sheet and the target column in it |
 | `--model` | `mlpnn` (MLP-NN v4.55, default) or `pinn` (PINN v3.26) |
 | `--target-nsys` | optional: nsys file of the same run measured on the target, to report the actual error |
+| `--target-clock` | SM clock the target GPU runs at [GHz]. Default: the clock a trained GPU's training data ran at (e.g. GB200 1.09), for a spec-sheet GPU the sheet's `sm_clock_boost` |
+| `--runtime-inputs` | optional, repeatable: actual GPU values (`spec,unit,<GPU columns>`, columns of trained GPUs) applied on top of the model's `runtime_inputs_training.csv`, e.g. `sm_clock_operating` [GHz] of a GPU that runs at another clock than in training |
 | `--out` | CSV the result row is appended to (one row per call) |
 
 Output (one line on stdout, one row in `--out`): predicted base and target times, speedup, anchored target time
 (measured base time / speedup), the seed spread, and a status: `known` (measured on the target, actual error given),
 `interpolated` (inside the trained range, 80% range given) or `extrapolated` (outside it, seed spread only). The
-script's header describes every column.
+script's header describes every column. The last three columns give the target clock used [GHz]
+(`target_clock_GHz`), the clock the model's training data of that GPU ran at (`training_clock_GHz`, NaN for a
+spec-sheet GPU) and where the clock comes from (`target_clock_from`: `--target-clock`, `--runtime-inputs`, `training`
+or `sheet boost`). A trained GPU run at another clock than in training is `extrapolated`.
