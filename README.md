@@ -50,6 +50,10 @@ Your own kernels: build the input CSV from ncu profiles with `examples/kernel_in
 | `data/` | GPU spec sheets (latest: `data/v4/gpu_microarch_specs.csv`), hypothetical GPUs and older data; see `data/README.md` |
 | `MLP_NN/obsolete/`, `PINN/obsolete/` | earlier versions |
 
+Versions: a model's version is its weights folder (`MLP_NN/v4.55/`, `PINN/v3.26/`). Releases of the repository
+are git tags named by date, `YYYY.MM.DD` (e.g. `2026.12.22`); each tag's message names the model versions it holds.
+To say what a result was made with, give both, e.g. PerfTools 2026.12.22 with MLP-NN v4.55.
+
 ## GPU specs
 
 `data/v4/gpu_microarch_specs.csv` holds datasheet values only; its `model_input` column marks each row as `yes` (a model
