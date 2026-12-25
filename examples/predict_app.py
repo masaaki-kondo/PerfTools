@@ -43,9 +43,18 @@ Clock of the target GPU: --target-clock GHZ is the SM clock the target runs at; 
     another clock is beyond what they saw: when it differs by more than 1%, a note is printed and the status is
     extrapolated (no 80% range). --runtime-inputs CSV (repeatable; spec,unit,<GPU columns> of
     trained GPUs) applies any other actual values on top of the model's runtime_inputs_training.csv, as mlp-nn.py /
-    pinn.py do. Three output columns at the end: target_clock_GHz (clock used), training_clock_GHz (clock of the
-    training data; NaN for a spec-sheet GPU) and target_clock_from (--target-clock, --runtime-inputs, training or
-    sheet boost).
+    pinn.py do. Four output columns at the end: target_clock_GHz (clock used), training_clock_GHz (clock of the
+    training data; NaN for a spec-sheet GPU), target_clock_from (--target-clock, --runtime-inputs, training or
+    sheet boost) and clock_mem_rule (off, or the factor --clock-mem-rule applied).
+
+Memory-bound kernels at another clock: --clock-mem-rule (2026-12-25, off by default). --target-clock rescales the
+    compute peaks but not the DRAM bandwidth the SMs can draw, and the models learned each trained GPU at its training
+    clock only (GB200 at 1.09 GHz, where its SMs cannot reach the full bandwidth). With the option, for a trained
+    target GPU at another clock than its training data, kernels at >= 80% of the base GPU's achievable DRAM bandwidth
+    are predicted at the training clock and scaled by the clock law of examples/clock_rule.py (never faster than the
+    datasheet bandwidth, never anchored below the roofline at the run clock); all other kernels keep the
+    --target-clock prediction. speedup and anchored_target_ms then include that floor. Nothing changes for a
+    spec-sheet GPU or at the training clock.
 
 Output: one line per call on stdout, and the same as one row appended to --out (header written when the file is new).
 
@@ -264,7 +273,8 @@ def predict(repo, model, rows, base, ri_files=()):
     num = lambda c: pd.to_numeric(P[c], errors="coerce").to_numpy()
     seeds = np.column_stack([num(c) for c in P.columns if c.startswith("et_seed")])   # kernels x seeds [ns]
     return {"et": num("Execution Time [ns]"), "seeds": seeds, "trust": num("trust_w"),
-            "limited": pd.to_numeric(P.get("issue_limited", pd.Series(0, index=P.index)), errors="coerce").fillna(0).to_numpy()}
+            "limited": pd.to_numeric(P.get("issue_limited", pd.Series(0, index=P.index)), errors="coerce").fillna(0).to_numpy(),
+            "troof": num("t_roof_ns") if "t_roof_ns" in P.columns else np.full(len(P), np.nan)}
 
 
 def out_of_range(dp, t, tables=None):
@@ -325,6 +335,10 @@ def main():
                          "its training data ran at (runtime_inputs_training.csv, e.g. GB200 1.09); for a spec-sheet GPU "
                          "the sheet's sm_clock_boost")
     ap.add_argument("--out", help="CSV to append the result row to")
+    ap.add_argument("--clock-mem-rule", action="store_true",
+                    help="(2026-12-25, off by default) for a trained target GPU at another SM clock than its training "
+                         "data (e.g. GB200 at 2.062 GHz): kernels at >= 80%% of the base GPU's achievable DRAM bandwidth "
+                         "follow the clock law of examples/clock_rule.py; the others keep the --target-clock prediction")
     a = ap.parse_args()
 
     # repo modules: the model's GPU tables and the feature lists (read-only use)
@@ -392,6 +406,14 @@ def main():
 
     ncu, ns, hd = read_ncu(a.ncu), read_nsys(a.nsys), read_header(a.ncu)
     run = os.path.basename(a.ncu)[:-4]
+    fcol = next((c for c in ncu.columns if str(c).startswith("SM Frequency")), None)   # (2026-12-25)
+    if fcol is not None:
+        f_src = float(pd.to_numeric(ncu[fcol], errors="coerce").median())
+        f_src = f_src / 1e9 if f_src > 1e5 else f_src / 1e3 if f_src > 100 else f_src   # Hz / MHz -> GHz
+        f_exp = (dp.GPU_CLOCKS.get(a.base.lower(), {}) or {}).get("ncu")
+        if f_src == f_src and f_exp and abs(f_src - f_exp) > 0.05 * f_exp:
+            print(f"warning: the {a.base} profile ran its SMs at {f_src:.3f} GHz; the models saw {a.base} profiles at "
+                  f"{f_exp:.3f} GHz. Predictions from it are not validated.", file=sys.stderr)
     spec, peaks = base_specs(dp, a.base, ncu)
 
     # one input row per kernel; SRC = base GPU, TGT = base GPU (1x reference) -- the sheet GPU is set below
@@ -442,6 +464,48 @@ def main():
               "(predicted_target_ms is still the prediction at that clock)", file=sys.stderr)
     Xt = X.assign(**target_columns(tspec)); Xt["tgt_gpu"] = a.gpu
     T = predict(a.repo, a.model, Xt, a.base, ri_all)                                      # the sheet GPU
+    # Clock-shift memory rule (--clock-mem-rule, 2026-12-25, off by default; examples/clock_rule.py): a trained GPU
+    # (the target) at another SM clock than its training data. The model is run once more at the training clock
+    # (T_L); kernels at >= 80% of the source GPU's achievable bandwidth then follow the cross-GPU clock law (T = s * T_L;
+    # their anchored time never below the run-clock roofline), the others keep the model at the run clock.
+    rule_info = {}
+    if a.clock_mem_rule:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import clock_rule
+        rule_dir = tempfile.TemporaryDirectory(prefix="predict_app_rule_")
+        atexit.register(rule_dir.cleanup)
+        mt = pd.to_numeric(X["Memory Throughput [byte/s]"], errors="coerce").to_numpy()
+        nbytes = mt * pd.to_numeric(X["Execution Time"], errors="coerce").to_numpy() * 1e-9   # DRAM bytes (source profile)
+        try:                                                                    # source GPU: datasheet bandwidth and SMs
+            ss = read_sheet(a.specs, a.base); bw_s, sm_s = ss["bw"], ss["sms"]
+        except SystemExit:                                                      # e.g. a MIG slice: no datasheet value
+            bw_s, sm_s = np.nan, np.nan
+        hw_s = dp.GPU_HW_FALLBACK[a.base.lower()]
+        bw_s = bw_s if bw_s == bw_s and bw_s > 0 else hw_s["dram_bw"]
+        sm_s = sm_s if sm_s == sm_s and sm_s > 0 else hw_s["n_sms"]
+        fs = f_src if (fcol is not None and f_src == f_src and f_src > 0) else (dp.GPU_CLOCKS.get(a.base.lower(), {}) or {}).get("ncu")
+        u_src = mt / clock_rule.achievable_bw(bw_s, sm_s, fs)                  # share of the bandwidth the source GPU can reach
+        for side, gname, R, Xs in (("target", a.gpu, T, Xt),):               # target side only (the base GPU is profiled)
+            gl = gname.lower()
+            if gl not in dp.GPU_CLOCKS:
+                continue                     # a spec-sheet GPU runs at its sheet clock
+            f_l = next((v for c, v in read_ri(ri_train)[1].items() if c.lower() == gl), np.nan)
+            f_r = (dp.GPU_CLOCKS[gl] or {}).get("operating") or np.nan
+            if not (f_l == f_l and f_r == f_r and abs(f_r - f_l) > 0.01 * f_l):
+                continue
+            sp = read_sheet(a.specs, gname)                                     # datasheet bandwidth and SMs
+            fl_csv = os.path.join(rule_dir.name, f"train_clock_{gname}.csv")
+            with open(fl_csv, "w", newline="") as fh:
+                csv.writer(fh, lineterminator="\n").writerows([["spec", "unit", gname], ["sm_clock_operating", "GHz", f_l]])
+            L = predict(a.repo, a.model, Xs, a.base, ri_all + [fl_csv])            # the same GPU at its training clock
+            et, mem, fac = clock_rule.apply_rule(nbytes, u_src, L["et"], R["et"], sp["bw"], sp["sms"], f_l, f_r)
+            R["seeds"] = np.column_stack([clock_rule.apply_rule(nbytes, u_src, L["seeds"][:, j], R["seeds"][:, j], sp["bw"],
+                                                                sp["sms"], f_l, f_r)[0] for j in range(R["seeds"].shape[1])])
+            R["et"] = et
+            rule_info[side] = (f_l, f_r, fac, mem)
+            print(f"note: --clock-mem-rule: {gname} at {f_r:.3f} GHz vs {f_l:.3f} GHz in training; "
+                  f"{int(mem.sum())} of {len(mem)} kernels memory-bound (>= 80% of the {a.base} achievable bandwidth): "
+                  f"their time x {fac:.3f}", file=sys.stderr)
     p_base, p_tgt, lim = B["et"], T["et"], T["limited"]
 
     ok = np.isfinite(launches) & np.isfinite(meas) & np.isfinite(p_base) & (p_base > 0) & np.isfinite(p_tgt) & (p_tgt > 0)
@@ -455,10 +519,20 @@ def main():
     res["model_err_base_%"] = (res["predicted_base_ms"] / res["measured_base_ms"] - 1) * 100   # actual error, base GPU
     res["speedup"] = res["predicted_base_ms"] / res["predicted_target_ms"]
     res["anchored_target_ms"] = res["measured_base_ms"] / res["speedup"]
+    if "target" in rule_info:   # a memory-bound kernel is never anchored below its roofline at the run clock;
+        mem_t, tr_t = rule_info["target"][3], T["troof"]   # the speedup then follows the floored anchored time
+        def anch(pb, pt):
+            with np.errstate(divide="ignore", invalid="ignore"):
+                short = np.where(mem_t & np.isfinite(tr_t), np.maximum(0.0, tr_t - meas * pt / pb), 0.0)
+            return res["measured_base_ms"] * ms(pt) / ms(pb) + ms(short)
+        res["anchored_target_ms"] = anch(p_base, p_tgt)
+        res["speedup"] = res["measured_base_ms"] / res["anchored_target_ms"]
 
     # seed spread: the app total from each ensemble member alone (same kernels, same launches)
     tgt_s = np.array([ms(T["seeds"][:, j]) for j in range(T["seeds"].shape[1])])
     spd_s = np.array([ms(B["seeds"][:, j]) for j in range(B["seeds"].shape[1])]) / tgt_s
+    if "target" in rule_info:   # each seed's speedup with the same anchored floor
+        spd_s = np.array([res["measured_base_ms"] / anch(B["seeds"][:, j], T["seeds"][:, j]) for j in range(T["seeds"].shape[1])])
     res.update({"predicted_target_ms_seed_min": float(tgt_s.min()), "predicted_target_ms_seed_max": float(tgt_s.max()),
                 "speedup_seed_min": float(spd_s.min()), "speedup_seed_max": float(spd_s.max())})
 
@@ -485,6 +559,7 @@ def main():
     res["target_clock_GHz"] = float(clk_used)                                     # (2026-12-22) clock the target ran at
     res["training_clock_GHz"] = float(clk_train)                                  # its training data's clock, else NaN
     res["target_clock_from"] = clk_from
+    res["clock_mem_rule"] = ("on: " + ", ".join(f"{k} x{v[2]:.3f}" for k, v in rule_info.items())) if rule_info else "off"
 
     print(", ".join(f"{k}={v:.6g}" if isinstance(v, float) else f"{k}={v}" for k, v in res.items()))
     if a.out:
