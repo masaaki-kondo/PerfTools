@@ -65,14 +65,10 @@ python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894
 python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894646bb.csv \
     --nsys examples/app_inputs/nsys/attention-cuda__894646bb.csv --base H200 \
     --specs data/dummy_gpu_specs_ship5.csv --gpu G3_8X --model mlpnn --out app_pred.csv
-# a trained GPU at another clock (GB200 at 2.062 GHz)
+# a trained GPU at another clock (GB200 at 2.062 GHz; memory-bound kernels follow the clock rule below)
 python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894646bb.csv \
     --nsys examples/app_inputs/nsys/attention-cuda__894646bb.csv --base H200 \
     --specs data/v4/gpu_microarch_specs.csv --gpu GB200 --target-clock 2.062 --model mlpnn --out app_pred.csv
-# the same, with memory-bound kernels scaled to that clock
-python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894646bb.csv \
-    --nsys examples/app_inputs/nsys/attention-cuda__894646bb.csv --base H200 \
-    --specs data/v4/gpu_microarch_specs.csv --gpu GB200 --target-clock 2.062 --clock-mem-rule --model mlpnn --out app_pred.csv
 ```
 
 | Option | Meaning |
@@ -84,7 +80,7 @@ python examples/predict_app.py --ncu examples/app_inputs/ncu/attention-cuda__894
 | `--target-nsys` | optional: nsys file of the same run measured on the target, to report the actual error |
 | `--target-clock` | SM clock the target GPU runs at [GHz]. Default: the clock a trained GPU's training data ran at (e.g. GB200 1.09), for a spec-sheet GPU the sheet's `sm_clock_boost` |
 | `--runtime-inputs` | optional, repeatable: actual GPU values (`spec,unit,<GPU columns>`, columns of trained GPUs) applied on top of the model's `runtime_inputs_training.csv`, e.g. `sm_clock_operating` [GHz] of a GPU that runs at another clock than in training |
-| `--clock-mem-rule` | optional (2026-12-25, off by default): for a trained GPU at another clock than its training data, kernels at >= 80% of the base GPU's achievable DRAM bandwidth are scaled by the clock law in `examples/clock_rule.py`; the other kernels keep the `--target-clock` prediction (see below) |
+| `--no-clock-mem-rule` | turns off the clock rule for memory-bound kernels (2026-12-25, on by default; see below): all kernels then get the plain `--target-clock` prediction |
 | `--out` | CSV the result row is appended to (one row per call) |
 
 Output (one line on stdout, one row in `--out`): predicted base and target times, speedup, anchored target time
@@ -96,9 +92,10 @@ spec-sheet GPU), where the clock comes from (`target_clock_from`: `--target-cloc
 or `sheet boost`) and `clock_mem_rule` (`off`, or `on: target x<factor>`). A trained GPU run at another clock than in
 training is `extrapolated`.
 
-`--clock-mem-rule`: `--target-clock` rescales the compute peaks but not the DRAM bandwidth the SMs can draw, and the
-models learned each trained GPU at the clock of its training data only. For GB200 that is 1.09 GHz, where its SMs
-cannot reach the full bandwidth, so memory-bound kernels come out too slow at 2.062 GHz. With the option, kernels
+Clock rule for memory-bound kernels (on by default, `--no-clock-mem-rule` turns it off): `--target-clock` rescales
+the compute peaks but not the DRAM bandwidth the SMs can draw, and the models learned each trained GPU at the clock
+of its training data only. For GB200 that is 1.09 GHz, where its SMs cannot reach the full bandwidth, so
+memory-bound kernels would come out too slow at 2.062 GHz. Therefore kernels
 that run at >= 80% of the base GPU's achievable bandwidth are predicted at the training clock and scaled by
 `A(f_train) / A(f_run)`, `A(f) = (BW^-4 + (30 B x SMs x f)^-4)^(-1/4)` (GB200 1.09 -> 2.062 GHz: x0.667), never
 faster than the datasheet bandwidth; the anchored time of such a kernel never goes below its roofline at the run

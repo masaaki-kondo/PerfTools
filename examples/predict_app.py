@@ -45,11 +45,11 @@ Clock of the target GPU: --target-clock GHZ is the SM clock the target runs at; 
     trained GPUs) applies any other actual values on top of the model's runtime_inputs_training.csv, as mlp-nn.py /
     pinn.py do. Four output columns at the end: target_clock_GHz (clock used), training_clock_GHz (clock of the
     training data; NaN for a spec-sheet GPU), target_clock_from (--target-clock, --runtime-inputs, training or
-    sheet boost) and clock_mem_rule (off, or the factor --clock-mem-rule applied).
+    sheet boost) and clock_mem_rule (off, or the factor the clock rule applied, below).
 
-Memory-bound kernels at another clock: --clock-mem-rule (2026-12-25, off by default). --target-clock rescales the
-    compute peaks but not the DRAM bandwidth the SMs can draw, and the models learned each trained GPU at its training
-    clock only (GB200 at 1.09 GHz, where its SMs cannot reach the full bandwidth). With the option, for a trained
+Memory-bound kernels at another clock (2026-12-25, on by default; --no-clock-mem-rule turns it off): --target-clock
+    rescales the compute peaks but not the DRAM bandwidth the SMs can draw, and the models learned each trained GPU at
+    its training clock only (GB200 at 1.09 GHz, where its SMs cannot reach the full bandwidth). So for a trained
     target GPU at another clock than its training data, kernels at >= 80% of the base GPU's achievable DRAM bandwidth
     are predicted at the training clock and scaled by the clock law of examples/clock_rule.py (never faster than the
     datasheet bandwidth, never anchored below the roofline at the run clock); all other kernels keep the
@@ -335,10 +335,11 @@ def main():
                          "its training data ran at (runtime_inputs_training.csv, e.g. GB200 1.09); for a spec-sheet GPU "
                          "the sheet's sm_clock_boost")
     ap.add_argument("--out", help="CSV to append the result row to")
-    ap.add_argument("--clock-mem-rule", action="store_true",
-                    help="(2026-12-25, off by default) for a trained target GPU at another SM clock than its training "
+    ap.add_argument("--clock-mem-rule", action=argparse.BooleanOptionalAction, default=True,
+                    help="(2026-12-25, on by default) for a trained target GPU at another SM clock than its training "
                          "data (e.g. GB200 at 2.062 GHz): kernels at >= 80%% of the base GPU's achievable DRAM bandwidth "
-                         "follow the clock law of examples/clock_rule.py; the others keep the --target-clock prediction")
+                         "follow the clock law of examples/clock_rule.py; the others keep the --target-clock prediction. "
+                         "--no-clock-mem-rule: the plain --target-clock prediction for all kernels")
     a = ap.parse_args()
 
     # repo modules: the model's GPU tables and the feature lists (read-only use)
@@ -464,7 +465,7 @@ def main():
               "(predicted_target_ms is still the prediction at that clock)", file=sys.stderr)
     Xt = X.assign(**target_columns(tspec)); Xt["tgt_gpu"] = a.gpu
     T = predict(a.repo, a.model, Xt, a.base, ri_all)                                      # the sheet GPU
-    # Clock-shift memory rule (--clock-mem-rule, 2026-12-25, off by default; examples/clock_rule.py): a trained GPU
+    # Clock-shift memory rule (2026-12-25, on by default, --no-clock-mem-rule turns it off; examples/clock_rule.py): a trained GPU
     # (the target) at another SM clock than its training data. The model is run once more at the training clock
     # (T_L); kernels at >= 80% of the source GPU's achievable bandwidth then follow the cross-GPU clock law (T = s * T_L;
     # their anchored time never below the run-clock roofline), the others keep the model at the run clock.

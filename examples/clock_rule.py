@@ -1,4 +1,4 @@
-"""Clock-shift memory rule, used by examples/predict_app.py --clock-mem-rule (2026-12-25, off by default).
+"""Clock-shift memory rule, used by examples/predict_app.py (2026-12-25, on by default; --no-clock-mem-rule turns it off).
 
 The models learned each trained GPU at one SM clock: the clock of its training data (e.g. GB200 at 1.09 GHz under ncu).
 Run at another clock, the --target-clock path scales the compute peaks and the latency floor, but not the DRAM bandwidth
